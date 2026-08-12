@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+
+jobs:
+  test-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 语法检查
+        shell: pwsh
+        run: |
+          $files = @('StardewSaveSync.ps1', 'StardewSaveSync-GUI.ps1', 'tests/run-tests.ps1', 'tests/gui-smoke.ps1')
+          foreach ($f in $files) {
+            $tokens = $null
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD $f), [ref]$tokens, [ref]$errors) | Out-Null
+            if ($errors.Count -gt 0) {
+              $errors | ForEach-Object { Write-Error "$f : $($_.Message)" }
+              exit 1
+            }
+            Write-Host "OK: $f"
+          }
+
+      - name: 核心功能测试
+        shell: pwsh
+        run: |
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./tests/run-tests.ps1

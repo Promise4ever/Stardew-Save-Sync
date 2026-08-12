@@ -1,0 +1,19 @@
+# 运行时自动生成的文件(包含本机路径/存档信息, 不要入库)
+StardewSaveSync-config.json
+StardewSaveSync-state.json
+backups/
+AndroidSaves/
+
+# 测试/调试产物
+界面预览.png
+gui-preview*.png
+tests/debug-*.ps1
+
+# Windows
+Thumbs.db
+Desktop.ini
+
+# 编辑器
+.vscode/
+.idea/
+*.swp

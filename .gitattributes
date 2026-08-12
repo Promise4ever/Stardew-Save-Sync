@@ -1,0 +1,7 @@
+# 统一行尾, 避免 Windows 下的 LF/CRLF 告警
+* text=auto
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.md text eol=lf
+*.yml text eol=lf
+*.json text eol=lf
