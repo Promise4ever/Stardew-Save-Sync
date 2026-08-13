@@ -144,6 +144,29 @@ try {
     $adb = Find-AdbExe
     Assert (($null -eq $adb) -or ([System.IO.Path]::IsPathRooted($adb))) '11b. 自动检测 adb 程序(未安装则为空)'
 
+    # --- 12. 画面缩放保留: 同步不互相带走对方的缩放设置 ---
+    Set-ContentSafe (Join-Path $script:Win 'FarmZ_999\FarmZ_999') '<SaveGame version="1.6"><zoomLevel>1.5</zoomLevel><uiScale>1.5</uiScale><x>pc</x></SaveGame>'
+    Set-ContentSafe (Join-Path $script:Win 'FarmZ_999\SaveGameInfo') '<name>ZZZ</name>'
+    Set-ContentSafe (Join-Path $script:And 'FarmZ_999\FarmZ_999') '<SaveGame version="1.6"><zoomLevel>0.75</zoomLevel><uiScale>0.75</uiScale><x>and</x></SaveGame>'
+    Set-ContentSafe (Join-Path $script:And 'FarmZ_999\SaveGameInfo') '<name>ZZZ</name>'
+    Set-Mtime (Join-Path $script:And 'FarmZ_999\FarmZ_999') (Get-Date).AddHours(6)
+    $out = Invoke-Main @('-Sync', '-Force', '-ConflictPolicy', 'newest', '-DeletePolicy', 'none')
+    $winZ = Get-ContentSafe (Join-Path $script:Win 'FarmZ_999\FarmZ_999')
+    $andZ = Get-ContentSafe (Join-Path $script:And 'FarmZ_999\FarmZ_999')
+    Assert ($winZ -match '<zoomLevel>1.5</zoomLevel>' -and $winZ -match '<x>and</x>') '12a. 安卓较新: 内容已更新但电脑缩放保留'
+    Assert ($andZ -match '<zoomLevel>0.75</zoomLevel>') '12b. 安卓端缩放保持原值'
+    $out = Invoke-Main @('-Sync', '-Force', '-ConflictPolicy', 'newest', '-DeletePolicy', 'none')
+    Assert ($out -match '已一致|无需同步|没有需要执行') '12c. 缩放差异不会导致重复同步'
+
+    # --- 13. 电脑修改后推送: 安卓端缩放仍然保留 ---
+    Set-ContentSafe (Join-Path $script:Win 'FarmZ_999\FarmZ_999') '<SaveGame version="1.6"><zoomLevel>1.5</zoomLevel><uiScale>1.5</uiScale><x>pc2</x></SaveGame>'
+    Set-Mtime (Join-Path $script:Win 'FarmZ_999\FarmZ_999') (Get-Date).AddHours(7)
+    $out = Invoke-Main @('-Sync', '-Force', '-ConflictPolicy', 'newest', '-DeletePolicy', 'none')
+    $andZ = Get-ContentSafe (Join-Path $script:And 'FarmZ_999\FarmZ_999')
+    Assert ($andZ -match '<x>pc2</x>' -and $andZ -match '<zoomLevel>0.75</zoomLevel>') '13a. 电脑修改已推送, 安卓端缩放保持原值'
+    $out = Invoke-Main @('-Sync', '-Force', '-ConflictPolicy', 'newest', '-DeletePolicy', 'none')
+    Assert ($out -match '已一致|无需同步|没有需要执行') '13b. 推送后状态稳定'
+
     Write-Host ''
     Write-Host ("测试完成: {0} 通过, {1} 失败" -f $script:Passes, $script:Fails)
     if ($script:Fails -gt 0) { exit 1 }

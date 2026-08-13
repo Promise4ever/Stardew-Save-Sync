@@ -109,6 +109,7 @@ function New-DefaultConfig {
         backupDir        = (Join-Path $script:ScriptDir 'backups')
         conflictPolicy   = 'newest'
         deletePolicy     = 'none'
+        preserveZoom     = 'both'
     }
 }
 
@@ -193,6 +194,11 @@ function Get-StdConfig {
         if (-not $script:Config.androidDevicePath) { $script:Config.androidDevicePath = '/storage/emulated/0/Android/data/com.chucklefish.stardewvalley/files/Saves' }
         if (-not $script:Config.backupDir) { $script:Config.backupDir = (Join-Path $script:ScriptDir 'backups') }
         if (-not $script:Config.adbPath) { $script:Config.adbPath = Find-AdbExe }
+        if (-not $script:Config.PSObject.Properties['preserveZoom']) {
+            $script:Config | Add-Member -NotePropertyName preserveZoom -NotePropertyValue 'both' -Force
+        } elseif ($script:Config.preserveZoom -notin @('none','pc','android','both')) {
+            $script:Config.preserveZoom = 'both'
+        }
     }
     # 命令行参数覆盖
     if ($BackupDir) { $script:Config.backupDir = $BackupDir }
@@ -550,8 +556,112 @@ function Get-EntryHash($entry) {
     return $entry.Md5
 }
 
-function Test-EntrySame($e1, $e2) {
+# ---------------------------------------------------------------
+# 画面缩放保留: 星露谷会把 zoomLevel/uiScale/localCoopBaseZoomLevel 写进主存档 XML,
+# 手机与电脑的缩放不同时, 直接同步会互相"带走"对方的画面缩放。
+# 方案: 比较时忽略缩放标签的差异(规范化哈希); 写入某侧时恢复该侧原有的缩放值。
+# ---------------------------------------------------------------
+$script:ZoomTags = @('zoomLevel','uiScale','localCoopBaseZoomLevel')
+
+function Is-ZoomManagedFile([string]$folder, [string]$file, $cfg) {
+    return ($cfg.preserveZoom -and $cfg.preserveZoom -ne 'none' -and $folder -and $file -and $file -eq $folder)
+}
+
+function Should-PreserveZoomSide($cfg, [string]$side) {
+    # side: 'pc' 或 'android'
+    $mode = $cfg.preserveZoom
+    if ($mode -eq 'both') { return $true }
+    if ($mode -eq 'pc') { return ($side -eq 'pc') }
+    if ($mode -eq 'android') { return ($side -eq 'android') }
+    return $false
+}
+
+function Read-TextBytes([string]$path) {
+    # 按 UTF-8 读取并去掉 BOM, 返回 @{ Text; HasBom }
+    $bytes = [System.IO.File]::ReadAllBytes($path)
+    $hasBom = ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
+    $text = if ($hasBom) { [System.Text.Encoding]::UTF8.GetString($bytes, 3, $bytes.Length - 3) } else { [System.Text.Encoding]::UTF8.GetString($bytes) }
+    return @{ Text = $text; HasBom = $hasBom }
+}
+
+function Get-SaveZoomValues([string]$path) {
+    # 读取主存档中的缩放值; 某标签出现多次(如多人存档)时不返回该标签, 不做修改
+    $map = @{}
+    if (-not $path -or -not (Test-Path -LiteralPath $path)) { return $map }
+    try {
+        $text = [System.IO.File]::ReadAllText($path, [System.Text.Encoding]::UTF8)
+    } catch { return $map }
+    foreach ($tag in $script:ZoomTags) {
+        $count = [regex]::Matches($text, '<' + $tag + '>').Count
+        if ($count -eq 0) { continue }
+        if ($count -ne 1) { return @{} }
+        $m = [regex]::Match($text, '<' + $tag + '>([^<]*)</' + $tag + '>')
+        if ($m.Success) { $map[$tag] = $m.Groups[1].Value }
+    }
+    return $map
+}
+
+function Restore-SaveZoom([string]$path, [hashtable]$oldValues) {
+    # 把 path 中主存档的缩放标签恢复为 oldValues 的值, 保留 BOM; 返回是否改动
+    if ($oldValues.Count -eq 0) { return $false }
+    $r = Read-TextBytes $path
+    if ($r.Text -notmatch '<(?:zoomLevel|uiScale|localCoopBaseZoomLevel)>') { return $false }
+    $changed = $false
+    foreach ($tag in $script:ZoomTags) {
+        if (-not $oldValues.ContainsKey($tag)) { continue }
+        $pattern = '<' + $tag + '>[^<]*</' + $tag + '>'
+        if ([regex]::IsMatch($r.Text, $pattern)) {
+            $r.Text = [regex]::Replace($r.Text, $pattern, '<' + $tag + '>' + $oldValues[$tag] + '</' + $tag + '>', 1)
+            $changed = $true
+        }
+    }
+    if ($changed) {
+        $out = [System.Text.Encoding]::UTF8.GetBytes($r.Text)
+        if ($r.HasBom) { $out = ([byte[]](0xEF,0xBB,0xBF)) + $out }
+        [System.IO.File]::WriteAllBytes($path, $out)
+    }
+    return $changed
+}
+
+function Get-EntrySyncHash($entry, [bool]$normalize) {
+    # 缩放保留模式的哈希: 有缩放标签时, 忽略缩放标签后计算; 否则与原始哈希一致
+    if (-not $normalize) { return Get-EntryHash $entry }
+    if ($entry.SyncMd5) { return $entry.SyncMd5 }
+    if ($entry.PSObject.Properties['LocalPath'] -and $entry.LocalPath -and (Test-Path -LiteralPath $entry.LocalPath)) {
+        $r = Read-TextBytes $entry.LocalPath
+    } elseif ($entry.PSObject.Properties['RemotePath']) {
+        $tmp = Join-Path $env:TEMP ('sdv_zoomhash_' + [guid]::NewGuid().ToString('N'))
+        try {
+            Invoke-AdbPullFile $entry.RemotePath $tmp
+            $r = Read-TextBytes $tmp
+        } finally {
+            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        }
+    } else {
+        throw '条目缺少路径信息, 无法计算哈希'
+    }
+    if ($r.Text -notmatch '<(?:zoomLevel|uiScale|localCoopBaseZoomLevel)>') {
+        $h = Get-EntryHash $entry
+    } else {
+        $norm = [regex]::Replace($r.Text, '<(zoomLevel|uiScale|localCoopBaseZoomLevel)>[^<]*</\1>', '')
+        $md5 = [System.Security.Cryptography.MD5]::Create()
+        try {
+            $h = ([BitConverter]::ToString($md5.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($norm))) -replace '-','')
+        } finally {
+            $md5.Dispose()
+        }
+    }
+    $entry | Add-Member -NotePropertyName SyncMd5 -NotePropertyValue $h -Force
+    return $h
+}
+
+function Test-EntrySame($e1, $e2, [bool]$normalize) {
     if ($null -eq $e1 -or $null -eq $e2) { return $false }
+    if ($normalize) {
+        # 快速路径: 完全一致直接视为相同; 否则忽略缩放标签再比较
+        if ($e1.Length -eq $e2.Length -and (Get-EntryHash $e1) -eq (Get-EntryHash $e2)) { return $true }
+        return ((Get-EntrySyncHash $e1 $true) -eq (Get-EntrySyncHash $e2 $true))
+    }
     if ($e1.Length -ne $e2.Length) { return $false }
     # 大小相同并不代表内容相同(如两端各自保存了同大小但不同的内容),
     # 因此一律再比对 MD5, 确保不遗漏冲突。
@@ -561,9 +671,9 @@ function Test-EntrySame($e1, $e2) {
 # ---------------------------------------------------------------
 # 同步计划
 # ---------------------------------------------------------------
-function Resolve-EntryConflict($fW, $fA, $bFile) {
-    $hW = Get-EntryHash $fW
-    $hA = Get-EntryHash $fA
+function Resolve-EntryConflict($fW, $fA, $bFile, [bool]$normalize) {
+    $hW = if ($normalize) { Get-EntrySyncHash $fW $true } else { Get-EntryHash $fW }
+    $hA = if ($normalize) { Get-EntrySyncHash $fA $true } else { Get-EntryHash $fA }
     if ($hW -eq $hA) { return 'same' }
     if ($null -ne $bFile -and $bFile.md5) {
         if ($bFile.md5 -eq $hW) { return 'A' }   # Windows 未变 → 安卓胜
@@ -585,12 +695,13 @@ function Add-SavePlanAction($plan, $type, $dir, $folder, $file, $detail) {
     })
 }
 
-function Compare-FileSets($plan, $wFiles, $aFiles, $bFiles, $folder, $warnPrefix) {
+function Compare-FileSets($plan, $wFiles, $aFiles, $bFiles, $folder, $warnPrefix, $cfg) {
     $files = @(($wFiles.Keys + $aFiles.Keys) | Sort-Object -Unique)
     foreach ($file in $files) {
         $fW = if ($wFiles.ContainsKey($file)) { $wFiles[$file] } else { $null }
         $fA = if ($aFiles.ContainsKey($file)) { $aFiles[$file] } else { $null }
         $bFile = if ($null -ne $bFiles -and $bFiles.ContainsKey($file)) { $bFiles[$file] } else { $null }
+        $normalize = Is-ZoomManagedFile $folder $file $cfg
 
         if ($null -eq $fW) {
             if ($null -ne $bFile) {
@@ -614,8 +725,8 @@ function Compare-FileSets($plan, $wFiles, $aFiles, $bFiles, $folder, $warnPrefix
             }
             continue
         }
-        if (Test-EntrySame $fW $fA) { continue }
-        $winner = Resolve-EntryConflict $fW $fA $bFile
+        if (Test-EntrySame $fW $fA $normalize) { continue }
+        $winner = Resolve-EntryConflict $fW $fA $bFile $normalize
         if ($winner -eq 'W') {
             Add-SavePlanAction $plan 'update' 'W2A' $folder $file 'Windows 端内容较新, 覆盖安卓端'
         } elseif ($winner -eq 'A') {
@@ -666,7 +777,7 @@ function New-SyncPlan($wState, $aState, $baseline, $cfg) {
         $wFiles = $wState.saves[$folder]
         $aFiles = $aState.saves[$folder]
         $bFiles = if ($null -ne $bFolder) { $bFolder } else { @{} }
-        Compare-FileSets $plan $wFiles $aFiles $bFiles $folder "$folder"
+        Compare-FileSets $plan $wFiles $aFiles $bFiles $folder "$folder" $cfg
     }
 
     # 顶层特殊文件(紧急存档等)
@@ -675,7 +786,7 @@ function New-SyncPlan($wState, $aState, $baseline, $cfg) {
     $topA = @{}
     foreach ($k in $wState.top.Keys) { $topW[$k] = $wState.top[$k] }
     foreach ($k in $aState.top.Keys) { $topA[$k] = $aState.top[$k] }
-    Compare-FileSets $plan $topW $topA $bTop '' '<存档根目录>'
+    Compare-FileSets $plan $topW $topA $bTop '' '<存档根目录>' $cfg
     return $plan
 }
 
@@ -739,6 +850,93 @@ function Copy-LocalFile([string]$src, [string]$dst) {
 function Get-StateEntry($state, $folder, $file) {
     if ($folder) { return $state.saves[$folder][$file] }
     return $state.top[$file]
+}
+
+function Invoke-UpdateCopyWithZoom($a, $cfg, $winnerEntry, $loserEntry, $backupRoot, $relPath, $isAdb, $remoteSaves) {
+    $side = if ($a.dir -eq 'W2A') { 'android' } else { 'pc' }
+    $isMain = ($a.folder -and $a.file -and $a.file -eq $a.folder)
+    $preserve = ($isMain -and (Should-PreserveZoomSide $cfg $side))
+    $oldZoom = @{}
+    if ($preserve) {
+        # 旧缩放值必须在覆盖前读取(adb W2A 例外: 旧文件在备份动作后才可读取)
+        if (-not ($a.dir -eq 'W2A' -and $isAdb)) {
+            $oldZoom = Get-SaveZoomValues $loserEntry.LocalPath
+        }
+    }
+
+    if ($a.dir -eq 'W2A') {
+        if (-not $isAdb) {
+            # folder 模式: 目标在电脑本地
+            Backup-LocalEntry $loserEntry $backupRoot $relPath
+            $dest = Join-SavePath $cfg.androidFolderPath $a.folder $a.file
+            Copy-LocalFile $winnerEntry.LocalPath $dest
+            if ($preserve) {
+                if ($oldZoom.Count -gt 0) {
+                    $mtime = (Get-Item -LiteralPath $dest).LastWriteTime
+                    if (Restore-SaveZoom $dest $oldZoom) {
+                        (Get-Item -LiteralPath $dest).LastWriteTime = $mtime
+                        $winnerEntry.LocalPath = $dest
+                        $winnerEntry.Length = (Get-Item -LiteralPath $dest).Length
+                        $winnerEntry.MtimeUtc = (Get-Item -LiteralPath $dest).LastWriteTime.ToUniversalTime()
+                        $winnerEntry.Md5 = $null
+                        $winnerEntry | Add-Member -NotePropertyName SyncMd5 -NotePropertyValue $null -Force
+                        Write-Info "已保留安卓端缩放设置: $($a.file)"
+                    }
+                }
+            }
+        } else {
+            # adb 模式: 备份后推送, 再从备份文件读取旧的缩放并修复远端
+            Backup-RemoteEntry $loserEntry $backupRoot $relPath
+            $remoteDest = Join-RemotePath (Join-RemotePath $remoteSaves $a.folder) $a.file
+            Invoke-AdbPushFile $winnerEntry.LocalPath $remoteDest
+            if ($preserve) {
+                $oldZoom = Get-SaveZoomValues (Join-Path $backupRoot $relPath)
+                if ($oldZoom.Count -gt 0) {
+                    $tmp = Join-Path $env:TEMP ('sdv_zoomfix_' + [guid]::NewGuid().ToString('N'))
+                    try {
+                        Invoke-AdbPullFile $remoteDest $tmp
+                        $mtime = (Get-Item -LiteralPath $tmp).LastWriteTime
+                        if (Restore-SaveZoom $tmp $oldZoom) {
+                            (Get-Item -LiteralPath $tmp).LastWriteTime = $mtime
+                            Invoke-AdbPushFile $tmp $remoteDest
+                            $winnerEntry.Length = (Get-Item -LiteralPath $tmp).Length
+                            $winnerEntry.MtimeUtc = $mtime.ToUniversalTime()
+                            $winnerEntry.Md5 = $null
+                            $winnerEntry | Add-Member -NotePropertyName SyncMd5 -NotePropertyValue $null -Force
+                            Write-Info "已保留安卓端缩放设置: $($a.file)"
+                        }
+                    } finally {
+                        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+                    }
+                }
+            }
+        }
+    } else {
+        # A2W: 写入 Windows 端
+        if (-not $isAdb) {
+            Backup-LocalEntry $loserEntry $backupRoot $relPath
+            $dest = Join-SavePath $cfg.windowsSavesPath $a.folder $a.file
+            Copy-LocalFile $winnerEntry.LocalPath $dest
+        } else {
+            Backup-LocalEntry $loserEntry $backupRoot $relPath
+            $dest = Join-SavePath $cfg.windowsSavesPath $a.folder $a.file
+            Invoke-AdbPullFile $winnerEntry.RemotePath $dest
+        }
+        if ($preserve) {
+            if ($oldZoom.Count -gt 0) {
+                $mtime = (Get-Item -LiteralPath $dest).LastWriteTime
+                if (Restore-SaveZoom $dest $oldZoom) {
+                    (Get-Item -LiteralPath $dest).LastWriteTime = $mtime
+                    $winnerEntry.LocalPath = $dest
+                    $winnerEntry.Length = (Get-Item -LiteralPath $dest).Length
+                    $winnerEntry.MtimeUtc = (Get-Item -LiteralPath $dest).LastWriteTime.ToUniversalTime()
+                    $winnerEntry.Md5 = $null
+                    $winnerEntry | Add-Member -NotePropertyName SyncMd5 -NotePropertyValue $null -Force
+                    Write-Info "已保留电脑端缩放设置: $($a.file)"
+                }
+            }
+        }
+    }
 }
 
 function Invoke-SyncPlan($plan, $cfg, $wState, $aState, $scope, $allowAsk) {
@@ -854,23 +1052,7 @@ function Invoke-SyncPlan($plan, $cfg, $wState, $aState, $scope, $allowAsk) {
                 $loserEntry = Get-StateEntry $loserSide $a.folder $a.file
                 $winnerEntry = Get-StateEntry $winnerSide $a.folder $a.file
                 $relPath = if ($a.folder) { Join-Path $a.folder $a.file } else { $a.file }
-                if (-not $isAdb) {
-                    if ($a.dir -eq 'W2A') {
-                        Backup-LocalEntry $loserEntry $backupRoot $relPath
-                        Copy-LocalFile $winnerEntry.LocalPath (Join-SavePath $cfg.androidFolderPath $a.folder $a.file)
-                    } else {
-                        Backup-LocalEntry $loserEntry $backupRoot $relPath
-                        Copy-LocalFile $winnerEntry.LocalPath (Join-SavePath $cfg.windowsSavesPath $a.folder $a.file)
-                    }
-                } else {
-                    if ($a.dir -eq 'W2A') {
-                        Backup-RemoteEntry $loserEntry $backupRoot $relPath
-                        Invoke-AdbPushFile $winnerEntry.LocalPath (Join-RemotePath (Join-RemotePath $remoteSaves $a.folder) $a.file)
-                    } else {
-                        Backup-LocalEntry $loserEntry $backupRoot $relPath
-                        Invoke-AdbPullFile $winnerEntry.RemotePath (Join-SavePath $cfg.windowsSavesPath $a.folder $a.file)
-                    }
-                }
+                Invoke-UpdateCopyWithZoom $a $cfg $winnerEntry $loserEntry $backupRoot $relPath $isAdb $remoteSaves
                 $synced.Add(@{ folder = $a.folder; file = $a.file; entry = $winnerEntry }) | Out-Null
                 Write-Ok "覆盖: $loc  ($($a.dir))"
             }
@@ -933,13 +1115,13 @@ function Invoke-SyncPlan($plan, $cfg, $wState, $aState, $scope, $allowAsk) {
 
     # 更新同步记录
     $baseline = Get-Baseline
-    Update-Baseline $baseline $synced $deleted
+    Update-Baseline $baseline $synced $deleted $cfg
     Save-Baseline $baseline
     Write-Ok '同步完成。'
     return $true
 }
 
-function Update-Baseline($baseline, $synced, $deleted) {
+function Update-Baseline($baseline, $synced, $deleted, $cfg) {
     foreach ($d in $deleted) {
         if ($d.folder) {
             if ($baseline.ContainsKey('saves') -and $baseline.saves.ContainsKey($d.folder)) {
@@ -954,10 +1136,12 @@ function Update-Baseline($baseline, $synced, $deleted) {
     }
     foreach ($s in $synced) {
         $e = $s.entry
+        $normalize = Is-ZoomManagedFile $s.folder $s.file $cfg
+        $hash = if ($normalize) { (Get-EntrySyncHash $e $true) } else { (Get-EntryHash $e) }
         $rec = @{
             length  = $e.Length
             mtimeUtc = $e.MtimeUtc.ToString('o')
-            md5     = (Get-EntryHash $e)
+            md5     = $hash
         }
         if ($s.folder) {
             if (-not $baseline.ContainsKey('saves')) { $baseline['saves'] = @{} }
@@ -1104,6 +1288,8 @@ function Edit-Settings {
     if ($v.Trim() -in @('newest','ask','skip')) { $cfg.conflictPolicy = $v.Trim() }
     $v = Read-Host "删除策略 [none=不传播删除 / mirror=镜像删除] ($($cfg.deletePolicy))"
     if ($v.Trim() -in @('none','mirror')) { $cfg.deletePolicy = $v.Trim() }
+    $v = Read-Host "保留画面缩放 [both=两端各自保留(推荐) / pc=只保留电脑 / android=只保留手机 / none=不保留] ($($cfg.preserveZoom))"
+    if ($v.Trim() -in @('none','pc','android','both')) { $cfg.preserveZoom = $v.Trim() }
 
     Save-StdConfig
 }
@@ -1119,6 +1305,8 @@ function Show-Help {
   3) 同步前请关闭游戏; 每次覆盖/删除前都会自动备份到 backups 目录。
   4) 传 PC→安卓前若使用过 mod, 必须先移除 mod 内容, 否则存档可能损坏。
   5) 安卓端紧急存档 EMERGENCY_SAVE 也会同步; 若不需要, 删除即可。
+  6) 画面缩放保留: 星露谷会把缩放写进存档, 同步到某侧时会自动恢复该侧原有的缩放
+     (设置 preserveZoom: both/pc/android/none), 避免手机和电脑互相改掉对方的画面缩放。
 命令行方式(定时任务/脚本):
   -Scan  预览  |  -Sync 双向  |  -Pull 安卓→Windows  |  -Push Windows→安卓
   附加: -Force 跳过确认, -ConflictPolicy newest/skip, -DeletePolicy none/mirror

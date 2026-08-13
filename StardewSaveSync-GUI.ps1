@@ -161,10 +161,21 @@ switch ($cfg.conflictPolicy) {
 }
 if ($cfg.deletePolicy -eq 'mirror') { $script:comboDelete.SelectedIndex = 1 } else { $script:comboDelete.SelectedIndex = 0 }
 
+# ---------- 4. 画面缩放保留 ----------
+$groupZoom = New-GroupBox '4. 画面缩放' 10 326 700 54
+$null = Add-Label '同步时:' 12 26 56 $groupZoom
+$script:comboZoom = Add-ComboBox 72 24 610 @('保留两端各自缩放(推荐)','只保留电脑端','只保留手机端','不保留(随存档走)') $groupZoom
+switch ($cfg.preserveZoom) {
+    'pc' { $script:comboZoom.SelectedIndex = 1 }
+    'android' { $script:comboZoom.SelectedIndex = 2 }
+    'none' { $script:comboZoom.SelectedIndex = 3 }
+    default { $script:comboZoom.SelectedIndex = 0 }
+}
+
 # ---------- 主按钮 ----------
-$script:btnSync = Add-Button '双向同步' 10 332 180 { Invoke-GuiSync 'both' }
-$script:btnScan = Add-Button '先看看要同步什么' 200 332 190 { Invoke-GuiScan }
-$script:btnMore = Add-Button '更多操作' 400 332 120 { Show-MoreMenu }
+$script:btnSync = Add-Button '双向同步' 10 392 180 { Invoke-GuiSync 'both' }
+$script:btnScan = Add-Button '先看看要同步什么' 200 392 190 { Invoke-GuiScan }
+$script:btnMore = Add-Button '更多操作' 400 392 120 { Show-MoreMenu }
 
 # 更多操作菜单
 $script:moreMenu = New-Object System.Windows.Forms.ContextMenuStrip
@@ -189,8 +200,8 @@ $script:moreMenu.Items.Add($miBakDir) | Out-Null
 
 # ---------- 日志 ----------
 $script:logBox = New-Object System.Windows.Forms.RichTextBox
-$script:logBox.Location = New-Object System.Drawing.Point(10, 388)
-$script:logBox.Size = New-Object System.Drawing.Size(725, 180)
+$script:logBox.Location = New-Object System.Drawing.Point(10, 448)
+$script:logBox.Size = New-Object System.Drawing.Size(725, 125)
 $script:logBox.ReadOnly = $true
 $script:logBox.BackColor = [System.Drawing.Color]::FromArgb(20, 24, 31)
 $script:logBox.ForeColor = [System.Drawing.Color]::WhiteSmoke
@@ -260,6 +271,12 @@ function Save-GuiSettings {
             default { 'newest' }
         }
         $cfg.deletePolicy = if ($script:comboDelete.SelectedIndex -eq 1) { 'mirror' } else { 'none' }
+        $cfg.preserveZoom = switch ($script:comboZoom.SelectedIndex) {
+            1 { 'pc' }
+            2 { 'android' }
+            3 { 'none' }
+            default { 'both' }
+        }
         Save-StdConfig
         $script:statusLabel.Text = '设置已保存'
     } catch {
