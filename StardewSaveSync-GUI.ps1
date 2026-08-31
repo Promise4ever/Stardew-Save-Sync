@@ -161,11 +161,12 @@ switch ($cfg.conflictPolicy) {
 }
 if ($cfg.deletePolicy -eq 'mirror') { $script:comboDelete.SelectedIndex = 1 } else { $script:comboDelete.SelectedIndex = 0 }
 
-# ---------- 4. 画面缩放保留 ----------
-$groupZoom = New-GroupBox '4. 画面缩放' 10 326 700 54
-$null = Add-Label '同步时:' 12 26 56 $groupZoom
-$script:comboZoom = Add-ComboBox 72 24 610 @('保留两端各自缩放(推荐)','只保留电脑端','只保留手机端','不保留(随存档走)') $groupZoom
-switch ($cfg.preserveZoom) {
+# ---------- 4. 游戏设置迁移 ----------
+# 星露谷把音量/缩放/全屏/按键等设置写进了主存档 XML, 同步时会连同存档一起搬走。
+$groupZoom = New-GroupBox '4. 游戏设置 (音量 / 缩放 / 按键)' 10 326 700 54
+$null = Add-Label '设置迁移:' 12 26 62 $groupZoom
+$script:comboZoom = Add-ComboBox 78 24 604 @('不迁移 · 两端各自保留自己的设置(推荐)','不迁移 · 两端都用电脑端的设置','不迁移 · 两端都用手机端的设置','迁移 · 设置随存档一起走') $groupZoom
+switch (Get-SettingsPolicy $cfg) {
     'pc' { $script:comboZoom.SelectedIndex = 1 }
     'android' { $script:comboZoom.SelectedIndex = 2 }
     'none' { $script:comboZoom.SelectedIndex = 3 }
@@ -271,7 +272,7 @@ function Save-GuiSettings {
             default { 'newest' }
         }
         $cfg.deletePolicy = if ($script:comboDelete.SelectedIndex -eq 1) { 'mirror' } else { 'none' }
-        $cfg.preserveZoom = switch ($script:comboZoom.SelectedIndex) {
+        $cfg.settingsPolicy = switch ($script:comboZoom.SelectedIndex) {
             1 { 'pc' }
             2 { 'android' }
             3 { 'none' }

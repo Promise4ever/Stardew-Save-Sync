@@ -21,6 +21,7 @@
   - 默认不传播删除操作(可改为镜像删除)
   - 忽略异常文件 *_STARDEWVALLEYSAVETMP* 和 SMAPI 备份 *.back.*
   - 推送至安卓前提示 mod 风险
+  - 游戏设置(音量/缩放/按键等写在主存档里)可选是否随存档迁移, 默认两端各自保留
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File .\StardewSaveSync.ps1
@@ -45,6 +46,7 @@ param(
     [ValidateSet('adb','folder')][string]$Mode,
     [ValidateSet('ask','newest','skip')][string]$ConflictPolicy,
     [ValidateSet('none','mirror')][string]$DeletePolicy,
+    [ValidateSet('both','pc','android','none')][string]$SettingsPolicy,
     [switch]$Force,
     [switch]$NoBackup,
     [switch]$ResetState
@@ -109,7 +111,7 @@ function New-DefaultConfig {
         backupDir        = (Join-Path $script:ScriptDir 'backups')
         conflictPolicy   = 'newest'
         deletePolicy     = 'none'
-        preserveZoom     = 'both'
+        settingsPolicy   = 'both'
     }
 }
 
@@ -194,10 +196,13 @@ function Get-StdConfig {
         if (-not $script:Config.androidDevicePath) { $script:Config.androidDevicePath = '/storage/emulated/0/Android/data/com.chucklefish.stardewvalley/files/Saves' }
         if (-not $script:Config.backupDir) { $script:Config.backupDir = (Join-Path $script:ScriptDir 'backups') }
         if (-not $script:Config.adbPath) { $script:Config.adbPath = Find-AdbExe }
-        if (-not $script:Config.PSObject.Properties['preserveZoom']) {
-            $script:Config | Add-Member -NotePropertyName preserveZoom -NotePropertyValue 'both' -Force
-        } elseif ($script:Config.preserveZoom -notin @('none','pc','android','both')) {
-            $script:Config.preserveZoom = 'both'
+        if (-not $script:Config.PSObject.Properties['settingsPolicy']) {
+            # 兼容旧配置: preserveZoom 的取值与 settingsPolicy 完全一致, 直接继承
+            $legacy = if ($script:Config.PSObject.Properties['preserveZoom']) { $script:Config.preserveZoom } else { $null }
+            if ($legacy -notin @('none','pc','android','both')) { $legacy = 'both' }
+            $script:Config | Add-Member -NotePropertyName settingsPolicy -NotePropertyValue $legacy -Force
+        } elseif ($script:Config.settingsPolicy -notin @('none','pc','android','both')) {
+            $script:Config.settingsPolicy = 'both'
         }
     }
     # 命令行参数覆盖
@@ -210,6 +215,7 @@ function Get-StdConfig {
     }
     if ($ConflictPolicy) { $script:Config.conflictPolicy = $ConflictPolicy }
     if ($DeletePolicy) { $script:Config.deletePolicy = $DeletePolicy }
+    if ($SettingsPolicy) { $script:Config.settingsPolicy = $SettingsPolicy }
     return $script:Config
 }
 
@@ -557,23 +563,61 @@ function Get-EntryHash($entry) {
 }
 
 # ---------------------------------------------------------------
-# 画面缩放保留: 星露谷会把 zoomLevel/uiScale/localCoopBaseZoomLevel 写进主存档 XML,
-# 手机与电脑的缩放不同时, 直接同步会互相"带走"对方的画面缩放。
-# 方案: 比较时忽略缩放标签的差异(规范化哈希); 写入某侧时恢复该侧原有的缩放值。
+# 游戏设置迁移
+#
+# 星露谷没有把设置放在单独的配置文件里, 而是直接写进主存档 XML:
+#   - <SaveGame> 根下的 <musicVolume> / <soundVolume>
+#   - 存档末尾的 <options> 节点: 音乐/音效/脚步/环境音量、画面缩放 zoomLevel/uiScale、
+#     全屏与分辨率、震动、自动奔跑、按键绑定…… 一共几十项
+#   - 紧随其后的 <splitscreenOptions />(分屏玩家的设置, 单人为空节点)
+# 因此"同步存档"会把设置一起搬走: 电脑上调好的音量、缩放会被手机端覆盖, 反之亦然。
+#
+# 处理方式(settingsPolicy):
+#   both    两端各自保留自己的设置(默认, 推荐)  —— 不迁移设置
+#   pc      两端统一用电脑端的设置              —— 不迁移设置
+#   android 两端统一用手机端的设置              —— 不迁移设置
+#   none    设置跟着存档一起走(旧版行为)         —— 迁移设置
+#
+# 实现: 把这几种区段整体摘出来当作"设置插槽"。
+#   1) 比较文件时忽略插槽内容(归一化哈希), 否则两端设置不同会被反复判定为"有变化";
+#   2) 覆盖写某端之前先记住该端原有的插槽, 写完后原样放回去。
 # ---------------------------------------------------------------
-$script:ZoomTags = @('zoomLevel','uiScale','localCoopBaseZoomLevel')
+$script:SettingsBlockTags  = @('options', 'splitscreenOptions')
+$script:SettingsScalarTags = @('musicVolume', 'soundVolume', 'zoomLevel', 'uiScale',
+                               'localCoopBaseZoomLevel', 'localCoopDesiredUIScale')
 
-function Is-ZoomManagedFile([string]$folder, [string]$file, $cfg) {
-    return ($cfg.preserveZoom -and $cfg.preserveZoom -ne 'none' -and $folder -and $file -and $file -eq $folder)
+function Get-SettingsPolicy($cfg) {
+    $p = if ($cfg -and $cfg.PSObject.Properties['settingsPolicy']) { $cfg.settingsPolicy } else { $null }
+    if ($p -notin @('none', 'pc', 'android', 'both')) { $p = 'both' }
+    return $p
 }
 
-function Should-PreserveZoomSide($cfg, [string]$side) {
-    # side: 'pc' 或 'android'
-    $mode = $cfg.preserveZoom
-    if ($mode -eq 'both') { return $true }
-    if ($mode -eq 'pc') { return ($side -eq 'pc') }
-    if ($mode -eq 'android') { return ($side -eq 'android') }
-    return $false
+function Get-SettingsPolicyLabel([string]$policy) {
+    switch ($policy) {
+        'both'    { return '不迁移 · 两端各自保留自己的设置' }
+        'pc'      { return '不迁移 · 两端都用电脑端设置' }
+        'android' { return '不迁移 · 两端都用手机端设置' }
+        'none'    { return '迁移 · 设置随存档一起走' }
+        default   { return $policy }
+    }
+}
+
+function Test-SettingsFile([string]$folder, [string]$file) {
+    # 只有主存档文件(与文件夹同名的那个)承载设置;
+    # SaveGameInfo、*_old、*_SVBAK 等都不含设置节点。
+    return ($folder -and $file -and ($file -eq $folder))
+}
+
+function Test-SettingsNormalize($cfg, [string]$folder, [string]$file) {
+    if (-not (Test-SettingsFile $folder $file)) { return $false }
+    return ((Get-SettingsPolicy $cfg) -ne 'none')
+}
+
+function Should-KeepSideSettings($cfg, [string]$side) {
+    # side: 'pc' 或 'android'; 判断写入该侧时是否要还原它自己的设置
+    $p = Get-SettingsPolicy $cfg
+    if ($p -eq 'both') { return $true }
+    return ($p -eq $side)
 }
 
 function Read-TextBytes([string]$path) {
@@ -584,73 +628,253 @@ function Read-TextBytes([string]$path) {
     return @{ Text = $text; HasBom = $hasBom }
 }
 
-function Get-SaveZoomValues([string]$path) {
-    # 读取主存档中的缩放值; 某标签出现多次(如多人存档)时不返回该标签, 不做修改
-    $map = @{}
-    if (-not $path -or -not (Test-Path -LiteralPath $path)) { return $map }
-    try {
-        $text = [System.IO.File]::ReadAllText($path, [System.Text.Encoding]::UTF8)
-    } catch { return $map }
-    foreach ($tag in $script:ZoomTags) {
-        $count = [regex]::Matches($text, '<' + $tag + '>').Count
-        if ($count -eq 0) { continue }
-        if ($count -ne 1) { return @{} }
-        $m = [regex]::Match($text, '<' + $tag + '>([^<]*)</' + $tag + '>')
-        if ($m.Success) { $map[$tag] = $m.Groups[1].Value }
+function Get-SettingsRegion([string]$text, [string]$tag) {
+    # 定位 <tag>…</tag> 或自闭合 <tag />; 返回 @{Tag;Start;Length;Text} 或 $null
+    $open  = '<' + $tag + '>'
+    $close = '</' + $tag + '>'
+    $i = $text.IndexOf($open, [System.StringComparison]::Ordinal)
+    if ($i -ge 0) {
+        $j = $text.IndexOf($close, $i + $open.Length, [System.StringComparison]::Ordinal)
+        if ($j -lt 0) { return $null }
+        $len = $j + $close.Length - $i
+        return @{ Tag = $tag; Start = $i; Length = $len; Text = $text.Substring($i, $len) }
     }
-    return $map
+    $m = [regex]::Match($text, '<' + [regex]::Escape($tag) + '\s*/>')
+    if ($m.Success) { return @{ Tag = $tag; Start = $m.Index; Length = $m.Length; Text = $m.Value } }
+    return $null
 }
 
-function Restore-SaveZoom([string]$path, [hashtable]$oldValues) {
-    # 把 path 中主存档的缩放标签恢复为 oldValues 的值, 保留 BOM; 返回是否改动
-    if ($oldValues.Count -eq 0) { return $false }
-    $r = Read-TextBytes $path
-    if ($r.Text -notmatch '<(?:zoomLevel|uiScale|localCoopBaseZoomLevel)>') { return $false }
-    $changed = $false
-    foreach ($tag in $script:ZoomTags) {
-        if (-not $oldValues.ContainsKey($tag)) { continue }
-        $pattern = '<' + $tag + '>[^<]*</' + $tag + '>'
-        if ([regex]::IsMatch($r.Text, $pattern)) {
-            $r.Text = [regex]::Replace($r.Text, $pattern, '<' + $tag + '>' + $oldValues[$tag] + '</' + $tag + '>', 1)
-            $changed = $true
+function Get-SettingsSlots([string]$text) {
+    # 挑出全部"设置插槽", 按出现位置升序返回。
+    # 返回 $null 表示结构有歧义(同名区段出现多处, 例如装了改写存档的 mod),
+    # 此时既不做保留也不做归一化, 退化为普通文件比较, 宁可不处理也不改坏存档。
+    if (-not $text) { return $null }
+    foreach ($tag in $script:SettingsBlockTags) {
+        if ([regex]::Matches($text, '<' + [regex]::Escape($tag) + '(\s+|>)').Count -gt 1) { return $null }
+    }
+    $blocks = New-Object System.Collections.ArrayList
+    foreach ($tag in $script:SettingsBlockTags) {
+        $r = Get-SettingsRegion $text $tag
+        if ($r) { [void]$blocks.Add($r) }
+    }
+    $slots = New-Object System.Collections.ArrayList
+    foreach ($b in $blocks) { [void]$slots.Add($b) }
+
+    foreach ($tag in $script:SettingsScalarTags) {
+        $ms = @([regex]::Matches($text, '<' + [regex]::Escape($tag) + '>[^<]*</' + [regex]::Escape($tag) + '>'))
+        if ($ms.Count -eq 0) { continue }
+        # 落在 <options> 区块里的标量已随区块整体处理, 这里只取区块之外的
+        $hit = $null
+        $ambiguous = $false
+        foreach ($m in $ms) {
+            $inBlock = $false
+            foreach ($b in $blocks) {
+                if ($m.Index -ge $b.Start -and $m.Index -lt ($b.Start + $b.Length)) { $inBlock = $true; break }
+            }
+            if ($inBlock) { continue }
+            if ($null -ne $hit) { $ambiguous = $true; break }
+            $hit = $m
+        }
+        if (-not $ambiguous -and $null -ne $hit) {
+            [void]$slots.Add(@{ Tag = $tag; Start = $hit.Index; Length = $hit.Length; Text = $hit.Value })
         }
     }
-    if ($changed) {
-        $out = [System.Text.Encoding]::UTF8.GetBytes($r.Text)
-        if ($r.HasBom) { $out = ([byte[]](0xEF,0xBB,0xBF)) + $out }
-        [System.IO.File]::WriteAllBytes($path, $out)
-    }
-    return $changed
+    # 注意: 必须用脚本块形式排序。PS 5.1 的 Sort-Object <属性名> 认不到哈希表里的键,
+    # 会退化成"按对象本身比较"而得到一个看似随机、实则固定的顺序, 那样下标就会错乱。
+    return @($slots | Sort-Object { [int]$_.Start })
 }
 
-function Get-EntrySyncHash($entry, [bool]$normalize) {
-    # 缩放保留模式的哈希: 有缩放标签时, 忽略缩放标签后计算; 否则与原始哈希一致
-    if (-not $normalize) { return Get-EntryHash $entry }
-    if ($entry.SyncMd5) { return $entry.SyncMd5 }
-    if ($entry.PSObject.Properties['LocalPath'] -and $entry.LocalPath -and (Test-Path -LiteralPath $entry.LocalPath)) {
-        $r = Read-TextBytes $entry.LocalPath
-    } elseif ($entry.PSObject.Properties['RemotePath']) {
-        $tmp = Join-Path $env:TEMP ('sdv_zoomhash_' + [guid]::NewGuid().ToString('N'))
+function Remove-SettingsSlots([string]$text, $slots) {
+    if ($null -eq $slots -or $slots.Count -eq 0) { return $text }
+    $sb = New-Object System.Text.StringBuilder
+    $pos = 0
+    foreach ($s in @($slots | Sort-Object { [int]$_.Start })) {
+        if ($s.Start -lt $pos) { continue }
+        [void]$sb.Append($text.Substring($pos, $s.Start - $pos))
+        $pos = $s.Start + $s.Length
+    }
+    if ($pos -lt $text.Length) { [void]$sb.Append($text.Substring($pos)) }
+    return $sb.ToString()
+}
+
+function Set-SettingsSlots([string]$text, $slots, $keepSlots) {
+    # 用 keepSlots 里同名区段的值替换 text 中的区段。
+    #
+    # 关键: 替换顺序必须按"目标文件里区段的真实位置"从后往前, 不能按 keepSlots 自己的位置排。
+    # 两端文件长度不同, 同一个区段在两端的先后顺序未必一致(例如小文件里 options 可能排在
+    # musicVolume 前面); 而由 default_options 构造出来的插槽位置干脆全是 0。
+    # 一旦顺序错了, 先改的那处会让后面的下标失效, 直接把存档写坏。
+    $byTag = @{}
+    foreach ($s in @($slots)) { $byTag[$s.Tag] = $s }
+
+    $jobs = New-Object System.Collections.ArrayList
+    foreach ($t in @($keepSlots)) {
+        if (-not $byTag.ContainsKey($t.Tag)) { continue }
+        $s = $byTag[$t.Tag]
+        if ($s.Text -ceq $t.Text) { continue }
+        [void]$jobs.Add(@{ Slot = $s; Keep = $t })
+    }
+
+    $changed = New-Object System.Collections.ArrayList
+    $result = $text
+    foreach ($j in @($jobs | Sort-Object { [int]$_.Slot.Start } -Descending)) {
+        $s = $j.Slot
+        $result = $result.Substring(0, $s.Start) + $j.Keep.Text + $result.Substring($s.Start + $s.Length)
+        [void]$changed.Add($s.Tag)
+    }
+    return @{ Text = $result; Changed = @($changed) }
+}
+
+function Get-TextMd5([string]$text) {
+    $md5 = [System.Security.Cryptography.MD5]::Create()
+    try {
+        return ([BitConverter]::ToString($md5.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($text))) -replace '-', '')
+    } finally { $md5.Dispose() }
+}
+
+# ---------------------------------------------------------------
+# 某一端"自己的游戏设置"从哪来
+#
+# 设置本质上属于游戏(App)而不是某一份存档: 除了存档里的 <options>, 游戏还在存档目录
+# 的上一级保存了一份全局设置 default_options(Windows: %appdata%\StardewValley\,
+# 安卓: .../com.chucklefish.stardewvalley/files/)。它的字段和存档 <options> 完全一致、
+# 顺序也一样(实测 1.6 版均为 75 项), 所以新存档第一次落到某一端时, 直接用它填充,
+# 而不是把另一端存档里的设置搬过来。
+# ---------------------------------------------------------------
+$script:DefaultOptionsName = 'default_options'
+
+function Get-DefaultOptionsSlots([string]$path) {
+    # 从游戏全局设置文件构造设置插槽; 文件不存在或格式不对时返回 $null
+    if (-not $path -or -not (Test-Path -LiteralPath $path)) { return $null }
+    try { $text = (Read-TextBytes $path).Text } catch { return $null }
+    $i = $text.IndexOf('<Options', [System.StringComparison]::Ordinal)
+    if ($i -lt 0) { return $null }
+    $openEnd = $text.IndexOf('>', $i)
+    $close = $text.LastIndexOf('</Options>', [System.StringComparison]::Ordinal)
+    if ($openEnd -lt 0 -or $close -le $openEnd) { return $null }
+    $inner = $text.Substring($openEnd + 1, $close - ($openEnd + 1))
+    if (-not $inner) { return $null }
+
+    $slots = New-Object System.Collections.ArrayList
+    [void]$slots.Add(@{ Tag = 'options'; Start = 0; Length = 0; Text = '<options>' + $inner + '</options>' })
+    # 存档根级的 <musicVolume>/<soundVolume> 对应全局设置里的 musicVolumeLevel/soundVolumeLevel
+    $volumeMap = @{ musicVolume = 'musicVolumeLevel'; soundVolume = 'soundVolumeLevel' }
+    foreach ($tag in @($volumeMap.Keys)) {
+        $src = $volumeMap[$tag]
+        $m = [regex]::Match($inner, '<' + $src + '>([^<]*)</' + $src + '>')
+        if ($m.Success) {
+            [void]$slots.Add(@{ Tag = $tag; Start = 0; Length = 0; Text = '<' + $tag + '>' + $m.Groups[1].Value + '</' + $tag + '>' })
+        }
+    }
+    return @($slots)
+}
+
+function Get-RemoteParentPath([string]$remotePath) {
+    if (-not $remotePath) { return $null }
+    $p = $remotePath.TrimEnd('/')
+    $i = $p.LastIndexOf('/')
+    if ($i -le 0) { return $null }
+    return $p.Substring(0, $i)
+}
+
+function Get-SideDefaultSettings($cfg, [string]$side, [bool]$isAdb, [string]$remoteSaves) {
+    # 读取某一端的全局设置文件 default_options, 返回设置插槽; 取不到返回 $null
+    if ($side -eq 'pc') {
+        $dir = Split-Path -Parent $cfg.windowsSavesPath
+        if (-not $dir) { return $null }
+        return Get-DefaultOptionsSlots (Join-Path $dir $script:DefaultOptionsName)
+    }
+    if ($isAdb) {
+        $parent = Get-RemoteParentPath $remoteSaves
+        if (-not $parent) { return $null }
+        $tmp = Join-Path $env:TEMP ('sdv_defopt_' + [guid]::NewGuid().ToString('N'))
         try {
-            Invoke-AdbPullFile $entry.RemotePath $tmp
-            $r = Read-TextBytes $tmp
+            Invoke-AdbPullFile (Join-RemotePath $parent $script:DefaultOptionsName) $tmp
+            return Get-DefaultOptionsSlots $tmp
+        } catch {
+            return $null
         } finally {
             Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
         }
-    } else {
-        throw '条目缺少路径信息, 无法计算哈希'
     }
-    if ($r.Text -notmatch '<(?:zoomLevel|uiScale|localCoopBaseZoomLevel)>') {
-        $h = Get-EntryHash $entry
-    } else {
-        $norm = [regex]::Replace($r.Text, '<(zoomLevel|uiScale|localCoopBaseZoomLevel)>[^<]*</\1>', '')
-        $md5 = [System.Security.Cryptography.MD5]::Create()
+    $dir = Split-Path -Parent $cfg.androidFolderPath
+    if (-not $dir) { return $null }
+    return Get-DefaultOptionsSlots (Join-Path $dir $script:DefaultOptionsName)
+}
+
+function Get-SettingsFromExistingSave($state) {
+    # 兜底: 拿不到全局设置时, 借该端已有存档里的设置当作这一端的偏好
+    # (说明这台机器上有人玩过, 那才是这一端真正习惯的设置)
+    if (-not $state -or -not $state.saves) { return $null }
+    foreach ($folder in @($state.saves.Keys)) {
+        $files = $state.saves[$folder]
+        if (-not $files) { continue }
+        if (-not (Test-SettingsFile $folder $folder)) { continue }
+        if (-not $files.ContainsKey($folder)) { continue }
+        $slots = Get-SettingsSlots (Get-EntryText $files[$folder])
+        if ($slots -and $slots.Count -gt 0) { return $slots }
+    }
+    return $null
+}
+
+function Get-NewSaveSettings($cfg, [string]$side, $targetState, [bool]$isAdb, [string]$remoteSaves) {
+    # 新存档第一次落到某一端时, 这一端自己的设置从哪来
+    $slots = Get-SideDefaultSettings $cfg $side $isAdb $remoteSaves
+    if ($slots -and $slots.Count -gt 0) { return @{ Slots = $slots; Source = $script:DefaultOptionsName } }
+    $slots = Get-SettingsFromExistingSave $targetState
+    if ($slots -and $slots.Count -gt 0) { return @{ Slots = $slots; Source = '该端已有存档' } }
+    return $null
+}
+
+function Get-EntryText($entry) {
+    # 本地文件直接读; 远端(adb)先拉到临时文件再读
+    if ($entry.PSObject.Properties['LocalPath'] -and $entry.LocalPath -and (Test-Path -LiteralPath $entry.LocalPath)) {
+        return (Read-TextBytes $entry.LocalPath).Text
+    }
+    if ($entry.PSObject.Properties['RemotePath'] -and $entry.RemotePath) {
+        $tmp = Join-Path $env:TEMP ('sdv_settingstxt_' + [guid]::NewGuid().ToString('N'))
         try {
-            $h = ([BitConverter]::ToString($md5.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($norm))) -replace '-','')
+            Invoke-AdbPullFile $entry.RemotePath $tmp
+            return (Read-TextBytes $tmp).Text
         } finally {
-            $md5.Dispose()
+            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
         }
     }
+    throw '条目缺少路径信息, 无法读取内容'
+}
+
+function Restore-SettingsOnFile([string]$path, $keepSlots) {
+    # 把 path 里的设置区段还原成 keepSlots 的值; 保留 BOM 与修改时间; 返回被改动的区段名
+    if ($null -eq $keepSlots -or $keepSlots.Count -eq 0) { return @() }
+    $r = Read-TextBytes $path
+    $slots = Get-SettingsSlots $r.Text
+    if ($null -eq $slots -or $slots.Count -eq 0) { return @() }
+    $res = Set-SettingsSlots $r.Text $slots $keepSlots
+    if ($res.Changed.Count -eq 0) { return @() }
+    $mtime = (Get-Item -LiteralPath $path).LastWriteTime
+    $out = [System.Text.Encoding]::UTF8.GetBytes($res.Text)
+    if ($r.HasBom) { $out = ([byte[]](0xEF, 0xBB, 0xBF)) + $out }
+    [System.IO.File]::WriteAllBytes($path, $out)
+    (Get-Item -LiteralPath $path).LastWriteTime = $mtime
+    return @($res.Changed)
+}
+
+function Reset-EntryHashCache($entry, [string]$path) {
+    # 内容被改写后清掉缓存的哈希, 并记录新的大小/时间(写入同步记录时用)
+    if ($path) {
+        $entry.Length   = (Get-Item -LiteralPath $path).Length
+        $entry.MtimeUtc = (Get-Item -LiteralPath $path).LastWriteTime.ToUniversalTime()
+    }
+    $entry.Md5 = $null
+    $entry | Add-Member -NotePropertyName SyncMd5 -NotePropertyValue $null -Force
+}
+
+function Get-EntrySyncHash($entry, [bool]$normalize) {
+    # 归一化哈希: 去掉设置区段后再算 MD5, 这样"只有设置不同"的存档不会被反复同步
+    if (-not $normalize) { return Get-EntryHash $entry }
+    if ($entry.SyncMd5) { return $entry.SyncMd5 }
+    $text = Get-EntryText $entry
+    $h = Get-TextMd5 (Remove-SettingsSlots $text (Get-SettingsSlots $text))
     $entry | Add-Member -NotePropertyName SyncMd5 -NotePropertyValue $h -Force
     return $h
 }
@@ -658,9 +882,10 @@ function Get-EntrySyncHash($entry, [bool]$normalize) {
 function Test-EntrySame($e1, $e2, [bool]$normalize) {
     if ($null -eq $e1 -or $null -eq $e2) { return $false }
     if ($normalize) {
-        # 快速路径: 完全一致直接视为相同; 否则忽略缩放标签再比较
-        if ($e1.Length -eq $e2.Length -and (Get-EntryHash $e1) -eq (Get-EntryHash $e2)) { return $true }
-        return ((Get-EntrySyncHash $e1 $true) -eq (Get-EntrySyncHash $e2 $true))
+        # 先按归一化比较; 若文件根本不含设置区段(归一化等于原样), 再退回原始哈希比较
+        if ((Get-EntrySyncHash $e1 $true) -eq (Get-EntrySyncHash $e2 $true)) { return $true }
+        if ($e1.Length -ne $e2.Length) { return $false }
+        return ((Get-EntryHash $e1) -eq (Get-EntryHash $e2))
     }
     if ($e1.Length -ne $e2.Length) { return $false }
     # 大小相同并不代表内容相同(如两端各自保存了同大小但不同的内容),
@@ -701,7 +926,7 @@ function Compare-FileSets($plan, $wFiles, $aFiles, $bFiles, $folder, $warnPrefix
         $fW = if ($wFiles.ContainsKey($file)) { $wFiles[$file] } else { $null }
         $fA = if ($aFiles.ContainsKey($file)) { $aFiles[$file] } else { $null }
         $bFile = if ($null -ne $bFiles -and $bFiles.ContainsKey($file)) { $bFiles[$file] } else { $null }
-        $normalize = Is-ZoomManagedFile $folder $file $cfg
+        $normalize = Test-SettingsNormalize $cfg $folder $file
 
         if ($null -eq $fW) {
             if ($null -ne $bFile) {
@@ -852,58 +1077,99 @@ function Get-StateEntry($state, $folder, $file) {
     return $state.top[$file]
 }
 
-function Invoke-UpdateCopyWithZoom($a, $cfg, $winnerEntry, $loserEntry, $backupRoot, $relPath, $isAdb, $remoteSaves) {
+function Write-SettingsKept([string]$sideLabel, [string]$file, $changedTags) {
+    Write-Info ("已保留{0}游戏设置 [{1}]: {2}" -f $sideLabel, ($changedTags -join ', '), $file)
+}
+
+function Initialize-NewSaveSettings($cfg, [string]$side, $targetState, [bool]$isAdb, [string]$remoteSaves,
+                                    [string]$localDest, [string]$remoteDest, [string]$displayName) {
+    # 新存档第一次落到目标端时, 用目标端自己的设置填充, 而不是把源端存档里的设置带过去。
+    # side 是"目标端": 'pc' 或 'android'; localDest / remoteDest 二选一。
+    $sideLabel = if ($side -eq 'pc') { '电脑端' } else { '手机端' }
+    $src = Get-NewSaveSettings $cfg $side $targetState $isAdb $remoteSaves
+    if (-not $src) {
+        Write-Warn "新建 $displayName : 没读到${sideLabel}的游戏设置, 暂时沿用另一端的设置; 在${sideLabel}游戏里改一次设置后, 两端就各自保留了。"
+        return
+    }
+    $changed = @()
+    if ($remoteDest) {
+        # 远端: 拉回来改好再推回去
+        $tmp = Join-Path $env:TEMP ('sdv_newset_' + [guid]::NewGuid().ToString('N'))
+        try {
+            Invoke-AdbPullFile $remoteDest $tmp
+            $mtime = (Get-Item -LiteralPath $tmp).LastWriteTime
+            $changed = @(Restore-SettingsOnFile $tmp $src.Slots)
+            if ($changed.Count -gt 0) {
+                (Get-Item -LiteralPath $tmp).LastWriteTime = $mtime
+                Invoke-AdbPushFile $tmp $remoteDest
+            }
+        } finally {
+            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        }
+    } else {
+        $changed = @(Restore-SettingsOnFile $localDest $src.Slots)
+    }
+    if ($changed.Count -gt 0) {
+        Write-Info ("新建 {0}: 已套用{1}自己的游戏设置(来源: {2}) [{3}]" -f $displayName, $sideLabel, $src.Source, ($changed -join ', '))
+    }
+}
+
+function Invoke-UpdateCopyWithSettings($a, $cfg, $winnerEntry, $loserEntry, $backupRoot, $relPath, $isAdb, $remoteSaves) {
     $side = if ($a.dir -eq 'W2A') { 'android' } else { 'pc' }
-    $isMain = ($a.folder -and $a.file -and $a.file -eq $a.folder)
-    $preserve = ($isMain -and (Should-PreserveZoomSide $cfg $side))
-    $oldZoom = @{}
-    if ($preserve) {
-        # 旧缩放值必须在覆盖前读取(adb W2A 例外: 旧文件在备份动作后才可读取)
+    $keep = ((Test-SettingsFile $a.folder $a.file) -and (Should-KeepSideSettings $cfg $side))
+    $keepSlots = $null
+    if ($keep) {
+        # 被覆盖一端的旧设置必须在写入前读取
+        # (adb 的 W2A 例外: 手机上的旧文件要等备份动作之后才拿得到)
         if (-not ($a.dir -eq 'W2A' -and $isAdb)) {
-            $oldZoom = Get-SaveZoomValues $loserEntry.LocalPath
+            $keepSlots = Get-SettingsSlots (Get-EntryText $loserEntry)
+            if ($null -eq $keepSlots) {
+                Write-Warn "[$relPath] 设置区段结构异常(同名区段出现多处), 本次不改设置。"
+                $keep = $false
+            }
         }
     }
 
     if ($a.dir -eq 'W2A') {
         if (-not $isAdb) {
-            # folder 模式: 目标在电脑本地
+            # folder 模式: 目标就在电脑本地
             Backup-LocalEntry $loserEntry $backupRoot $relPath
             $dest = Join-SavePath $cfg.androidFolderPath $a.folder $a.file
             Copy-LocalFile $winnerEntry.LocalPath $dest
-            if ($preserve) {
-                if ($oldZoom.Count -gt 0) {
-                    $mtime = (Get-Item -LiteralPath $dest).LastWriteTime
-                    if (Restore-SaveZoom $dest $oldZoom) {
-                        (Get-Item -LiteralPath $dest).LastWriteTime = $mtime
-                        $winnerEntry.LocalPath = $dest
-                        $winnerEntry.Length = (Get-Item -LiteralPath $dest).Length
-                        $winnerEntry.MtimeUtc = (Get-Item -LiteralPath $dest).LastWriteTime.ToUniversalTime()
-                        $winnerEntry.Md5 = $null
-                        $winnerEntry | Add-Member -NotePropertyName SyncMd5 -NotePropertyValue $null -Force
-                        Write-Info "已保留安卓端缩放设置: $($a.file)"
-                    }
+            if ($keep) {
+                $changed = @(Restore-SettingsOnFile $dest $keepSlots)
+                if ($changed.Count -gt 0) {
+                    $winnerEntry.LocalPath = $dest
+                    Reset-EntryHashCache $winnerEntry $dest
+                    Write-SettingsKept '手机端' $a.file $changed
                 }
             }
         } else {
-            # adb 模式: 备份后推送, 再从备份文件读取旧的缩放并修复远端
+            # adb 模式: 备份后推送, 再从备份文件读回手机端原来的设置并写回远端
             Backup-RemoteEntry $loserEntry $backupRoot $relPath
             $remoteDest = Join-RemotePath (Join-RemotePath $remoteSaves $a.folder) $a.file
             Invoke-AdbPushFile $winnerEntry.LocalPath $remoteDest
-            if ($preserve) {
-                $oldZoom = Get-SaveZoomValues (Join-Path $backupRoot $relPath)
-                if ($oldZoom.Count -gt 0) {
-                    $tmp = Join-Path $env:TEMP ('sdv_zoomfix_' + [guid]::NewGuid().ToString('N'))
+            if ($keep) {
+                $backupPath = Join-Path $backupRoot $relPath
+                if (Test-Path -LiteralPath $backupPath) {
+                    $keepSlots = Get-SettingsSlots ((Read-TextBytes $backupPath).Text)
+                }
+                if ($null -eq $keepSlots) {
+                    Write-Warn "[$relPath] 未能读取手机端原有设置, 本次设置将随存档迁移。"
+                } else {
+                    $tmp = Join-Path $env:TEMP ('sdv_settingsfix_' + [guid]::NewGuid().ToString('N'))
                     try {
                         Invoke-AdbPullFile $remoteDest $tmp
                         $mtime = (Get-Item -LiteralPath $tmp).LastWriteTime
-                        if (Restore-SaveZoom $tmp $oldZoom) {
+                        $changed = @(Restore-SettingsOnFile $tmp $keepSlots)
+                        if ($changed.Count -gt 0) {
                             (Get-Item -LiteralPath $tmp).LastWriteTime = $mtime
                             Invoke-AdbPushFile $tmp $remoteDest
                             $winnerEntry.Length = (Get-Item -LiteralPath $tmp).Length
                             $winnerEntry.MtimeUtc = $mtime.ToUniversalTime()
                             $winnerEntry.Md5 = $null
                             $winnerEntry | Add-Member -NotePropertyName SyncMd5 -NotePropertyValue $null -Force
-                            Write-Info "已保留安卓端缩放设置: $($a.file)"
+                            Write-SettingsKept '手机端' $a.file $changed
                         }
                     } finally {
                         Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
@@ -913,27 +1179,19 @@ function Invoke-UpdateCopyWithZoom($a, $cfg, $winnerEntry, $loserEntry, $backupR
         }
     } else {
         # A2W: 写入 Windows 端
+        Backup-LocalEntry $loserEntry $backupRoot $relPath
+        $dest = Join-SavePath $cfg.windowsSavesPath $a.folder $a.file
         if (-not $isAdb) {
-            Backup-LocalEntry $loserEntry $backupRoot $relPath
-            $dest = Join-SavePath $cfg.windowsSavesPath $a.folder $a.file
             Copy-LocalFile $winnerEntry.LocalPath $dest
         } else {
-            Backup-LocalEntry $loserEntry $backupRoot $relPath
-            $dest = Join-SavePath $cfg.windowsSavesPath $a.folder $a.file
             Invoke-AdbPullFile $winnerEntry.RemotePath $dest
         }
-        if ($preserve) {
-            if ($oldZoom.Count -gt 0) {
-                $mtime = (Get-Item -LiteralPath $dest).LastWriteTime
-                if (Restore-SaveZoom $dest $oldZoom) {
-                    (Get-Item -LiteralPath $dest).LastWriteTime = $mtime
-                    $winnerEntry.LocalPath = $dest
-                    $winnerEntry.Length = (Get-Item -LiteralPath $dest).Length
-                    $winnerEntry.MtimeUtc = (Get-Item -LiteralPath $dest).LastWriteTime.ToUniversalTime()
-                    $winnerEntry.Md5 = $null
-                    $winnerEntry | Add-Member -NotePropertyName SyncMd5 -NotePropertyValue $null -Force
-                    Write-Info "已保留电脑端缩放设置: $($a.file)"
-                }
+        if ($keep) {
+            $changed = @(Restore-SettingsOnFile $dest $keepSlots)
+            if ($changed.Count -gt 0) {
+                $winnerEntry.LocalPath = $dest
+                Reset-EntryHashCache $winnerEntry $dest
+                Write-SettingsKept '电脑端' $a.file $changed
             }
         }
     }
@@ -992,13 +1250,20 @@ function Invoke-SyncPlan($plan, $cfg, $wState, $aState, $scope, $allowAsk) {
         switch ($a.type) {
             'new' {
                 $srcSide = if ($a.dir -eq 'W2A') { $wState } else { $aState }
+                # 目标端: W2A 是安卓, A2W 是电脑
+                $tgtSide = if ($a.dir -eq 'W2A') { $aState } else { $wState }
+                $destSide = if ($a.dir -eq 'W2A') { 'android' } else { 'pc' }
                 if ($a.file) {
                     $entry = Get-StateEntry $srcSide $a.folder $a.file
+                    $localDest = $null
+                    $remoteDest = $null
                     if ($a.dir -eq 'W2A') {
                         if (-not $isAdb) {
-                            Copy-LocalFile $entry.LocalPath (Join-SavePath $cfg.androidFolderPath $a.folder $a.file)
+                            $localDest = Join-SavePath $cfg.androidFolderPath $a.folder $a.file
+                            Copy-LocalFile $entry.LocalPath $localDest
                         } else {
-                            Invoke-AdbPushFile $entry.LocalPath (Join-RemotePath (Join-RemotePath $remoteSaves $a.folder) $a.file)
+                            $remoteDest = Join-RemotePath (Join-RemotePath $remoteSaves $a.folder) $a.file
+                            Invoke-AdbPushFile $entry.LocalPath $remoteDest
                         }
                     } else {
                         $localDest = Join-SavePath $cfg.windowsSavesPath $a.folder $a.file
@@ -1008,6 +1273,9 @@ function Invoke-SyncPlan($plan, $cfg, $wState, $aState, $scope, $allowAsk) {
                             Invoke-AdbPullFile $entry.RemotePath $localDest
                         }
                     }
+                    if ((Test-SettingsFile $a.folder $a.file) -and ((Get-SettingsPolicy $cfg) -ne 'none')) {
+                        Initialize-NewSaveSettings $cfg $destSide $tgtSide $isAdb $remoteSaves -localDest $localDest -remoteDest $remoteDest -displayName $a.file
+                    }
                     $synced.Add(@{ folder = $a.folder; file = $a.file; entry = $entry }) | Out-Null
                     Write-Ok "新建: $loc  ($($a.dir))"
                 } else {
@@ -1015,11 +1283,15 @@ function Invoke-SyncPlan($plan, $cfg, $wState, $aState, $scope, $allowAsk) {
                     $srcFiles = $srcSide.saves[$a.folder]
                     foreach ($name in @($srcFiles.Keys)) {
                         $entry = $srcFiles[$name]
+                        $localDest = $null
+                        $remoteDest = $null
                         if ($a.dir -eq 'W2A') {
                             if (-not $isAdb) {
-                                Copy-LocalFile $entry.LocalPath (Join-SavePath $cfg.androidFolderPath $a.folder $name)
+                                $localDest = Join-SavePath $cfg.androidFolderPath $a.folder $name
+                                Copy-LocalFile $entry.LocalPath $localDest
                             } else {
-                                Invoke-AdbPushFile $entry.LocalPath (Join-RemotePath (Join-RemotePath $remoteSaves $a.folder) $name)
+                                $remoteDest = Join-RemotePath (Join-RemotePath $remoteSaves $a.folder) $name
+                                Invoke-AdbPushFile $entry.LocalPath $remoteDest
                             }
                         } else {
                             $localDest = Join-SavePath $cfg.windowsSavesPath $a.folder $name
@@ -1028,6 +1300,9 @@ function Invoke-SyncPlan($plan, $cfg, $wState, $aState, $scope, $allowAsk) {
                             } else {
                                 Invoke-AdbPullFile $entry.RemotePath $localDest
                             }
+                        }
+                        if ((Test-SettingsFile $a.folder $name) -and ((Get-SettingsPolicy $cfg) -ne 'none')) {
+                            Initialize-NewSaveSettings $cfg $destSide $tgtSide $isAdb $remoteSaves -localDest $localDest -remoteDest $remoteDest -displayName "$($a.folder)\$name"
                         }
                         $synced.Add(@{ folder = $a.folder; file = $name; entry = $entry }) | Out-Null
                     }
@@ -1052,7 +1327,7 @@ function Invoke-SyncPlan($plan, $cfg, $wState, $aState, $scope, $allowAsk) {
                 $loserEntry = Get-StateEntry $loserSide $a.folder $a.file
                 $winnerEntry = Get-StateEntry $winnerSide $a.folder $a.file
                 $relPath = if ($a.folder) { Join-Path $a.folder $a.file } else { $a.file }
-                Invoke-UpdateCopyWithZoom $a $cfg $winnerEntry $loserEntry $backupRoot $relPath $isAdb $remoteSaves
+                Invoke-UpdateCopyWithSettings $a $cfg $winnerEntry $loserEntry $backupRoot $relPath $isAdb $remoteSaves
                 $synced.Add(@{ folder = $a.folder; file = $a.file; entry = $winnerEntry }) | Out-Null
                 Write-Ok "覆盖: $loc  ($($a.dir))"
             }
@@ -1136,7 +1411,7 @@ function Update-Baseline($baseline, $synced, $deleted, $cfg) {
     }
     foreach ($s in $synced) {
         $e = $s.entry
-        $normalize = Is-ZoomManagedFile $s.folder $s.file $cfg
+        $normalize = Test-SettingsNormalize $cfg $s.folder $s.file
         $hash = if ($normalize) { (Get-EntrySyncHash $e $true) } else { (Get-EntryHash $e) }
         $rec = @{
             length  = $e.Length
@@ -1220,6 +1495,7 @@ function Show-Status {
     Write-SyncMsg 'info' ("  备份目录           : {0}" -f $cfg.backupDir)
     Write-SyncMsg 'info' ("  冲突策略           : {0}" -f $cfg.conflictPolicy)
     Write-SyncMsg 'info' ("  删除策略           : {0}" -f $cfg.deletePolicy)
+    Write-SyncMsg 'info' ("  设置迁移           : {0}" -f (Get-SettingsPolicyLabel (Get-SettingsPolicy $cfg)))
     Write-SyncMsg 'info' ("  同步记录文件       : {0}" -f $script:StatePath)
     Write-Info '============================================='
 }
@@ -1288,8 +1564,11 @@ function Edit-Settings {
     if ($v.Trim() -in @('newest','ask','skip')) { $cfg.conflictPolicy = $v.Trim() }
     $v = Read-Host "删除策略 [none=不传播删除 / mirror=镜像删除] ($($cfg.deletePolicy))"
     if ($v.Trim() -in @('none','mirror')) { $cfg.deletePolicy = $v.Trim() }
-    $v = Read-Host "保留画面缩放 [both=两端各自保留(推荐) / pc=只保留电脑 / android=只保留手机 / none=不保留] ($($cfg.preserveZoom))"
-    if ($v.Trim() -in @('none','pc','android','both')) { $cfg.preserveZoom = $v.Trim() }
+
+    Write-Info '游戏设置(音量/缩放/全屏/按键等)是写在主存档里的, 同步时会被一起带走。'
+    Write-Info ('  当前: {0}' -f (Get-SettingsPolicyLabel (Get-SettingsPolicy $cfg)))
+    $v = Read-Host "设置迁移 [both=不迁移,两端各自保留(推荐) / pc=两端都用电脑端 / android=两端都用手机端 / none=迁移,设置随存档走] ($($cfg.settingsPolicy))"
+    if ($v.Trim() -in @('none','pc','android','both')) { $cfg.settingsPolicy = $v.Trim() }
 
     Save-StdConfig
 }
@@ -1305,11 +1584,19 @@ function Show-Help {
   3) 同步前请关闭游戏; 每次覆盖/删除前都会自动备份到 backups 目录。
   4) 传 PC→安卓前若使用过 mod, 必须先移除 mod 内容, 否则存档可能损坏。
   5) 安卓端紧急存档 EMERGENCY_SAVE 也会同步; 若不需要, 删除即可。
-  6) 画面缩放保留: 星露谷会把缩放写进存档, 同步到某侧时会自动恢复该侧原有的缩放
-     (设置 preserveZoom: both/pc/android/none), 避免手机和电脑互相改掉对方的画面缩放。
+  6) 游戏设置迁移: 星露谷把「音乐/音效音量、画面缩放、全屏、按键绑定」等设置
+     直接写进了主存档 XML(不是单独的配置文件), 所以同步存档会把设置一起带走。
+     用"设置迁移"选项决定要不要跟随存档迁移:
+       both    不迁移, 两端各自保留自己的设置(默认, 推荐)
+       pc      不迁移, 两端统一用电脑端的设置
+       android 不迁移, 两端统一用手机端的设置
+       none    迁移, 设置随存档一起走
+     注意: 某个存档第一次传到另一端时, 那端还没有任何设置可保留,
+           本次会连设置一起复制过去, 之后两端就各自保留自己的设置了。
 命令行方式(定时任务/脚本):
   -Scan  预览  |  -Sync 双向  |  -Pull 安卓→Windows  |  -Push Windows→安卓
-  附加: -Force 跳过确认, -ConflictPolicy newest/skip, -DeletePolicy none/mirror
+  附加: -Force 跳过确认, -ConflictPolicy newest/ask/skip, -DeletePolicy none/mirror,
+        -SettingsPolicy both/pc/android/none
 '@
 }
 
